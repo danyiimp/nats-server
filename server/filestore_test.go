@@ -10700,6 +10700,59 @@ func Benchmark_FileStoreSubjectStateConsistencyOptimizationPerf(b *testing.B) {
 	}
 }
 
+func BenchmarkFileStoreNumPendingMultiTailWildcard(b *testing.B) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: b.TempDir(), BlockSize: 32 * 1024},
+		StreamConfig{Name: "TEST", Subjects: []string{"ev.>"}, Storage: FileStorage},
+	)
+	require_NoError(b, err)
+	defer fs.Stop()
+
+	const ids = 20_000
+	msg := bytes.Repeat([]byte("Z"), 64)
+	for i := 0; i < ids; i++ {
+		id := fmt.Sprintf("%05d", i)
+		_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.main", id), nil, msg, 0)
+		require_NoError(b, err)
+		_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.step.x.y.z", id), nil, msg, 0)
+		require_NoError(b, err)
+		_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.other", id), nil, msg, 0)
+		require_NoError(b, err)
+		_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.misc.p.q.r", id), nil, msg, 0)
+		require_NoError(b, err)
+	}
+	for i := 0; i < 500; i++ {
+		id := fmt.Sprintf("%05d", i)
+		_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.main", id), nil, msg, 0)
+		require_NoError(b, err)
+		_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.step.x.y.z", id), nil, msg, 0)
+		require_NoError(b, err)
+	}
+
+	filters := gsl.NewSublist[struct{}]()
+	for i := 0; i < 500; i++ {
+		id := fmt.Sprintf("%05d", i)
+		require_NoError(b, filters.Insert(fmt.Sprintf("ev.*.*.*.*.%s.main", id), struct{}{}))
+		require_NoError(b, filters.Insert(fmt.Sprintf("ev.*.*.*.*.%s.step.*.*.*", id), struct{}{}))
+	}
+
+	state := fs.State()
+	sseq := state.LastSeq - 10
+	fs.mu.RLock()
+	nblks := len(fs.blks)
+	seqStart, _ := fs.selectMsgBlockWithIndex(sseq)
+	fs.mu.RUnlock()
+	require_True(b, seqStart >= nblks/2)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		total, _, err := fs.NumPendingMulti(sseq, filters, false)
+		require_NoError(b, err)
+		require_True(b, total > 0)
+	}
+}
+
 func Benchmark_FileStoreNumPendingMaxMsgsPerSubjectOneByStartSequence(b *testing.B) {
 	fs, err := newFileStore(
 		FileStoreConfig{StoreDir: b.TempDir(), BlockSize: 1024},
@@ -11162,6 +11215,310 @@ func TestFileStoreNumPendingMulti(t *testing.T) {
 		}
 	}
 	require_Equal(t, total, checkTotal)
+}
+
+func fileStoreNumPendingMultiWant(t *testing.T, fs *fileStore, sseq uint64, sl *gsl.SimpleSublist, lastPerSubject bool) uint64 {
+	t.Helper()
+	state := fs.State()
+	if state.Msgs == 0 || sseq > state.LastSeq {
+		return 0
+	}
+	if sseq < state.FirstSeq {
+		sseq = state.FirstSeq
+	}
+	countLast := lastPerSubject || fs.cfg.MaxMsgsPer == 1
+	seen := make(map[string]struct{})
+	var total uint64
+	var smv StoreMsg
+	for seq := sseq; seq <= state.LastSeq; seq++ {
+		sm, err := fs.LoadMsg(seq, &smv)
+		if err != nil {
+			continue
+		}
+		if sl != nil && !sl.HasInterest(sm.subj) {
+			continue
+		}
+		if countLast {
+			if _, ok := seen[sm.subj]; ok {
+				continue
+			}
+			seen[sm.subj] = struct{}{}
+		}
+		total++
+	}
+	return total
+}
+
+func checkFileStoreNumPendingMulti(t *testing.T, fs *fileStore, sseq uint64, sl *gsl.SimpleSublist, lastPerSubject bool) {
+	t.Helper()
+	total, validThrough, err := fs.NumPendingMulti(sseq, sl, lastPerSubject)
+	require_NoError(t, err)
+	require_Equal(t, validThrough, fs.State().LastSeq)
+	require_Equal(t, total, fileStoreNumPendingMultiWant(t, fs, sseq, sl, lastPerSubject))
+}
+
+func TestFileStoreNumPendingMultiBranches(t *testing.T) {
+	newStore := func(t *testing.T, maxMsgsPer int64) *fileStore {
+		t.Helper()
+		fs, err := newFileStore(
+			FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+			StreamConfig{Name: "zzz", Subjects: []string{"ev.>"}, Storage: FileStorage, MaxMsgsPer: maxMsgsPer})
+		require_NoError(t, err)
+		t.Cleanup(func() { fs.Stop() })
+		return fs
+	}
+
+	fill := func(t *testing.T, fs *fileStore, ids, rounds int) {
+		t.Helper()
+		msg := bytes.Repeat([]byte("Z"), 32)
+		for r := 0; r < rounds; r++ {
+			for i := 0; i < ids; i++ {
+				id := fmt.Sprintf("%03d", i)
+				_, _, err := fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.main", id), nil, msg, 0)
+				require_NoError(t, err)
+				_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.step.x.y.z", id), nil, msg, 0)
+				require_NoError(t, err)
+				_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.other", id), nil, msg, 0)
+				require_NoError(t, err)
+			}
+		}
+	}
+
+	exactFilters := func(t *testing.T) *gsl.SimpleSublist {
+		t.Helper()
+		sl := gsl.NewSublist[struct{}]()
+		require_NoError(t, sl.Insert("ev.a.b.c.d.001.main", struct{}{}))
+		require_NoError(t, sl.Insert("ev.a.b.c.d.002.step.x.y.z", struct{}{}))
+		require_NoError(t, sl.Insert("ev.a.b.c.d.003.other", struct{}{}))
+		return sl
+	}
+	wildcardFilters := func(t *testing.T) *gsl.SimpleSublist {
+		t.Helper()
+		sl := gsl.NewSublist[struct{}]()
+		require_NoError(t, sl.Insert("ev.*.*.*.*.001.main", struct{}{}))
+		require_NoError(t, sl.Insert("ev.*.*.*.*.002.step.*.*.*", struct{}{}))
+		require_NoError(t, sl.Insert("ev.*.*.*.*.003.>", struct{}{}))
+		return sl
+	}
+	earlyOnlyFilters := func(t *testing.T) *gsl.SimpleSublist {
+		t.Helper()
+		sl := gsl.NewSublist[struct{}]()
+		require_NoError(t, sl.Insert("early.only.subject", struct{}{}))
+		return sl
+	}
+
+	pickSeqs := func(t *testing.T, fs *fileStore) (start, mid, tail uint64) {
+		t.Helper()
+		state := fs.State()
+		start = state.FirstSeq
+		fs.mu.RLock()
+		nblks := len(fs.blks)
+		require_True(t, nblks >= 4)
+		midBlk := fs.blks[nblks/4]
+		tailBlk := fs.blks[(nblks/2)+((nblks-nblks/2)/2)]
+		mid = atomic.LoadUint64(&midBlk.first.seq) + 1
+		tail = atomic.LoadUint64(&tailBlk.first.seq) + 1
+		midStart, _ := fs.selectMsgBlockWithIndex(mid)
+		tailStart, _ := fs.selectMsgBlockWithIndex(tail)
+		fs.mu.RUnlock()
+		require_True(t, midStart < nblks/2)
+		require_True(t, tailStart >= nblks/2)
+		if mid > state.LastSeq {
+			mid = state.LastSeq
+		}
+		if tail > state.LastSeq {
+			tail = state.LastSeq
+		}
+		return start, mid, tail
+	}
+
+	checkAll := func(t *testing.T, fs *fileStore, phase string) {
+		t.Helper()
+		start, mid, tail := pickSeqs(t, fs)
+		filters := []struct {
+			name string
+			sl   *gsl.SimpleSublist
+		}{
+			{"All", func() *gsl.SimpleSublist {
+				sl := gsl.NewSublist[struct{}]()
+				require_NoError(t, sl.Insert(fwcs, struct{}{}))
+				return sl
+			}()},
+			{"Exact", exactFilters(t)},
+			{"Wildcard", wildcardFilters(t)},
+			{"None", func() *gsl.SimpleSublist {
+				sl := gsl.NewSublist[struct{}]()
+				require_NoError(t, sl.Insert("ev.*.*.*.*.999.main", struct{}{}))
+				return sl
+			}()},
+			{"EarlyOnly", earlyOnlyFilters(t)},
+		}
+		for _, lastPerSubject := range []bool{false, true} {
+			for _, sseq := range []uint64{start, mid, tail, fs.State().LastSeq, fs.State().LastSeq + 1} {
+				for _, filter := range filters {
+					t.Run(fmt.Sprintf("%s/%s/last=%v/seq=%d", phase, filter.name, lastPerSubject, sseq), func(t *testing.T) {
+						checkFileStoreNumPendingMulti(t, fs, sseq, filter.sl, lastPerSubject)
+					})
+				}
+			}
+		}
+	}
+
+	t.Run("Default", func(t *testing.T) {
+		fs := newStore(t, 0)
+		fill(t, fs, 20, 8)
+		_, _, err := fs.StoreMsg("early.only.subject", nil, []byte("Z"), 0)
+		require_NoError(t, err)
+		fill(t, fs, 20, 8)
+		checkAll(t, fs, "initial")
+
+		removed, err := fs.RemoveMsg(fs.State().FirstSeq + 3)
+		require_NoError(t, err)
+		require_True(t, removed)
+		removed, err = fs.RemoveMsg(fs.State().LastSeq - 2)
+		require_NoError(t, err)
+		require_True(t, removed)
+		checkAll(t, fs, "removed")
+
+		_, err = fs.PurgeEx(_EMPTY_, fs.State().FirstSeq+40, 0)
+		require_NoError(t, err)
+		checkAll(t, fs, "purged")
+	})
+
+	t.Run("MaxMsgsPerOne", func(t *testing.T) {
+		fs := newStore(t, 1)
+		msg := bytes.Repeat([]byte("Z"), 32)
+		for i := 0; i < 40; i++ {
+			id := fmt.Sprintf("%03d", i)
+			_, _, err := fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.main", id), nil, msg, 0)
+			require_NoError(t, err)
+			_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.step.x.y.z", id), nil, msg, 0)
+			require_NoError(t, err)
+		}
+		checkAll(t, fs, "initial")
+		_, err := fs.PurgeEx(_EMPTY_, fs.State().FirstSeq+10, 0)
+		require_NoError(t, err)
+		checkAll(t, fs, "purged")
+	})
+}
+
+func TestFileStoreNumPendingMultiTailWildcardPurge(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 32 * 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"ev.>"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	const ids = 20_000
+	msg := bytes.Repeat([]byte("Z"), 64)
+	for i := 0; i < ids; i++ {
+		id := fmt.Sprintf("%05d", i)
+		_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.main", id), nil, msg, 0)
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.step.x.y.z", id), nil, msg, 0)
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.other", id), nil, msg, 0)
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.misc.p.q.r", id), nil, msg, 0)
+		require_NoError(t, err)
+	}
+	for i := 0; i < 500; i++ {
+		id := fmt.Sprintf("%05d", i)
+		_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.main", id), nil, msg, 0)
+		require_NoError(t, err)
+		_, _, err = fs.StoreMsg(fmt.Sprintf("ev.a.b.c.d.%s.step.x.y.z", id), nil, msg, 0)
+		require_NoError(t, err)
+	}
+
+	filters := gsl.NewSublist[struct{}]()
+	for i := 0; i < 500; i++ {
+		id := fmt.Sprintf("%05d", i)
+		require_NoError(t, filters.Insert(fmt.Sprintf("ev.*.*.*.*.%s.main", id), struct{}{}))
+		require_NoError(t, filters.Insert(fmt.Sprintf("ev.*.*.*.*.%s.step.*.*.*", id), struct{}{}))
+	}
+
+	state := fs.State()
+	sseq := state.LastSeq - 10
+	fs.mu.RLock()
+	nblks := len(fs.blks)
+	seqStart, _ := fs.selectMsgBlockWithIndex(sseq)
+	psimSize := fs.psim.Size()
+	fs.mu.RUnlock()
+	require_True(t, psimSize >= 80_000)
+	require_True(t, seqStart >= nblks/2)
+	checkFileStoreNumPendingMulti(t, fs, sseq, filters, false)
+
+	start := time.Now()
+	total, _, err := fs.NumPendingMulti(sseq, filters, false)
+	require_NoError(t, err)
+	require_True(t, total > 0)
+	require_LessThan(t, time.Since(start), 50*time.Millisecond)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var maxPending, maxStore atomic.Int64
+	errCh := make(chan error, 64)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				seq := fs.State().LastSeq - 10
+				if seq < 1 {
+					seq = 1
+				}
+				t0 := time.Now()
+				_, _, err := fs.NumPendingMulti(seq, filters, false)
+				elapsed := time.Since(t0)
+				if err != nil {
+					select {
+					case errCh <- err:
+					default:
+					}
+					return
+				}
+				for {
+					cur := maxPending.Load()
+					if elapsed.Nanoseconds() <= cur || maxPending.CompareAndSwap(cur, elapsed.Nanoseconds()) {
+						break
+					}
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 3; i++ {
+		first := fs.State().FirstSeq
+		_, err = fs.PurgeEx(_EMPTY_, first+7000, 0)
+		require_NoError(t, err)
+		t0 := time.Now()
+		_, _, err = fs.StoreMsg("ev.a.b.c.d.00000.main", nil, msg, 0)
+		elapsed := time.Since(t0)
+		require_NoError(t, err)
+		for {
+			cur := maxStore.Load()
+			if elapsed.Nanoseconds() <= cur || maxStore.CompareAndSwap(cur, elapsed.Nanoseconds()) {
+				break
+			}
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		require_NoError(t, err)
+	default:
+	}
+
+	require_LessThan(t, time.Duration(maxPending.Load()), 100*time.Millisecond)
+	require_LessThan(t, time.Duration(maxStore.Load()), 100*time.Millisecond)
+	checkFileStoreNumPendingMulti(t, fs, fs.State().LastSeq-10, filters, false)
 }
 
 func TestFileStoreMessageTTL(t *testing.T) {

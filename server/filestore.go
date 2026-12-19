@@ -4876,7 +4876,11 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 	if lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
 		lbm = make(map[string]bool)
 	}
-	if sl != nil {
+	// Scanning the last blocks is cheaper than intersecting psim when the
+	// starting sequence is already in the tail. Keep the psim walk for
+	// last-per-subject, MaxMsgsPer==1, and the downward adjustment path.
+	useTailScan := !(lastPerSubject || fs.cfg.MaxMsgsPer == 1) && seqStart >= (len(fs.blks)/2)
+	if sl != nil && !useTailScan {
 		bi := fs.blks[seqStart].index
 		stree.IntersectGSL(fs.psim, sl, func(subj []byte, info *psi) bool {
 			matchedMsgs += info.total
